@@ -1,0 +1,20 @@
+[build-system]
+requires = ["setuptools>=68"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "mini-vllm"
+version = "0.1.0"
+description = "From-scratch lightweight LLM inference engine (KV Cache, PagedAttention, Continuous Batching, Quantization)"
+requires-python = ">=3.10"
+dependencies = [
+    "torch",
+    "transformers",
+    "safetensors",
+    "huggingface_hub",
+    "psutil",
+    "matplotlib",
+]
+
+[tool.setuptools.packages.find]
+include = ["mini_vllm*"]
