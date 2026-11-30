@@ -5,9 +5,9 @@ A clean, educational yet benchmark-driven LLM inference engine built from scratc
 ## Project Roadmap
 
 - [x] **M0**: Project setup, device/memory utilities, PyTorch environment
-- [x] **M1**: From-scratch modern Transformer (`RMSNorm`, `RoPE`, `GQA`, `SwiGLU`) + direct `safetensors` loading + `< 1e-4` numerical parity with HuggingFace
-- [ ] **M2**: Standardized benchmark harness (`TTFT`, `TPOT`, `Throughput`, `Peak VRAM`, `torch.profiler`)
-- [ ] **M3**: KV Cache implementation + naive vs cached speedup & profiling analysis
+- [x] **M1**: From-scratch modern Transformer (`RMSNorm`, `RoPE`, `GQA`, `SwiGLU`) + direct `safetensors` loading + `0.00e+00` numerical parity with HuggingFace
+- [x] **M2**: Standardized benchmark harness (`TTFT`, `TPOT`, `Throughput`, `Peak VRAM`, `torch.profiler`)
+- [x] **M3**: Pre-allocated contiguous KV Cache (`O(1)` in-place update) + Naive vs Cached scaling benchmark & profiler analysis
 - [ ] **M4**: PagedAttention (`BlockManager`, physical KV block pool, block tables, zero fragmentation)
 - [ ] **M5**: Continuous Batching Scheduler (iteration-level Prefill/Decode scheduling)
 - [ ] **M6**: Weight Quantization (`W8A16`/`W4A16`) or Speculative Decoding + final benchmark charts
@@ -15,9 +15,21 @@ A clean, educational yet benchmark-driven LLM inference engine built from scratc
 ## Quickstart
 
 ```bash
-# Run unit tests + HuggingFace numerical parity check
+# Run all unit tests + HuggingFace & KV-Cache parity checks
 .venv/bin/pytest -v -s
 
 # Run M1 from-scratch generation on Qwen2.5-0.5B-Instruct
 .venv/bin/python scripts/m1_generate.py
+
+# Run M2/M3 Naive vs KV-Cache benchmark + torch.profiler analysis
+.venv/bin/python scripts/benchmark_m2_m3.py --gen-lengths 32 64 128 256
 ```
+
+## M3 Benchmark Snapshot (`Qwen2.5-0.5B-Instruct`, FP16, Apple Silicon MPS)
+
+| Gen Len | Naive TPOT (ms) | KV-Cache TPOT (ms) | Naive TPS | KV-Cache TPS | Speedup | Static KV Util (`max_len=2048`) | Exact Parity |
+|--------:|----------------:|-------------------:|----------:|-------------:|--------:|--------------------------------:|:------------:|
+| 32 | 40.06 | 43.13 | 24.8 | 23.2 | 0.93x | 3.2% | YES |
+| 64 | 55.28 | 30.02 | 18.1 | 32.8 | 1.81x | 4.8% | YES |
+| 128 | 90.61 | 31.65 | 11.1 | 31.3 | 2.83x | 7.9% | YES |
+| 256 | 150.48 | 34.11 | 6.7 | 29.2 | **4.39x** | 14.2% | YES |

@@ -76,7 +76,7 @@ def test_gqa_causality() -> None:
 
     pos = torch.arange(6).unsqueeze(0)
     cos, sin = rope(pos, dtype=x1.dtype)
-    mask = build_causal_mask(6, x1.device, x1.dtype)
+    mask = build_causal_mask(query_len=6, past_len=0, device=x1.device, dtype=x1.dtype)
 
     out1 = attn(x1, cos, sin, attention_mask=mask)
     out2 = attn(x2, cos, sin, attention_mask=mask)
