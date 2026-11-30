@@ -1,4 +1,4 @@
-"""From-scratch Qwen2 / Llama Causal Language Model with direct safetensors loading & KV Cache."""
+"""From-scratch Qwen2 / Llama Causal LM supporting Naive, Contiguous KV Cache, and PagedAttention."""
 
 from __future__ import annotations
 
@@ -21,6 +21,7 @@ from mini_vllm.layers import (
 
 if TYPE_CHECKING:
     from mini_vllm.kv_cache import KVCache
+    from mini_vllm.paged_cache import PagedAttentionContext
 
 
 def build_causal_mask(
@@ -29,14 +30,7 @@ def build_causal_mask(
     device: torch.device,
     dtype: torch.dtype,
 ) -> torch.Tensor | None:
-    """Create an additive causal mask of shape [1, 1, query_len, past_len + query_len].
-
-    - Decode step (`query_len == 1`): the single new token attends to ALL `past_len + 1` tokens,
-      so no masking is needed (returns None, saving an elementwise GPU kernel launch!).
-    - Prefill (`past_len == 0, query_len > 1`): standard upper-triangular `-inf` mask.
-    - Chunked prefill (`past_len > 0, query_len > 1`): all `past_len` prefix columns are 0.0,
-      followed by an upper-triangular causal block for the new `query_len` tokens.
-    """
+    """Create an additive causal mask of shape [1, 1, query_len, past_len + query_len]."""
     if query_len == 1:
         return None
 
@@ -50,6 +44,18 @@ def build_causal_mask(
         mask = causal_block
 
     return mask.unsqueeze(0).unsqueeze(0)  # [1, 1, T, past + T]
+
+
+def build_packed_position_ids(
+    paged_ctx: PagedAttentionContext,
+    device: torch.device,
+) -> torch.Tensor:
+    """Build packed [1, total_new_tokens] position_ids matching each sequence's offset."""
+    pos_chunks = [
+        torch.arange(past, past + q_len, device=device, dtype=torch.long)
+        for past, q_len in zip(paged_ctx.past_lens, paged_ctx.query_lens)
+    ]
+    return torch.cat(pos_chunks, dim=0).unsqueeze(0)
 
 
 class DecoderLayer(nn.Module):
@@ -70,6 +76,7 @@ class DecoderLayer(nn.Module):
         sin: torch.Tensor,
         attention_mask: torch.Tensor | None = None,
         kv_cache: KVCache | None = None,
+        paged_ctx: PagedAttentionContext | None = None,
     ) -> torch.Tensor:
         # Pre-Norm Attention + Residual Connection
         residual = hidden_states
@@ -80,6 +87,7 @@ class DecoderLayer(nn.Module):
             sin=sin,
             attention_mask=attention_mask,
             kv_cache=kv_cache,
+            paged_ctx=paged_ctx,
         )
         hidden_states = residual + hidden_states
 
@@ -112,28 +120,35 @@ class TransformerBackbone(nn.Module):
         input_ids: torch.Tensor,
         position_ids: torch.Tensor | None = None,
         kv_cache: KVCache | None = None,
+        paged_ctx: PagedAttentionContext | None = None,
     ) -> torch.Tensor:
-        # input_ids: [B, T]  (Prefill: T=prompt_len; Decode: T=1)
+        if kv_cache is not None and paged_ctx is not None:
+            raise ValueError("Pass either kv_cache or paged_ctx, not both.")
+
         batch_size, seq_len = input_ids.shape
         device = input_ids.device
-        past_len = kv_cache.seq_len if kv_cache is not None else 0
-
         hidden_states = self.embed_tokens(input_ids)  # [B, T, H]
 
-        if position_ids is None:
-            position_ids = (
-                torch.arange(past_len, past_len + seq_len, device=device, dtype=torch.long)
-                .unsqueeze(0)
-                .expand(batch_size, -1)
+        if paged_ctx is not None:
+            if position_ids is None:
+                position_ids = build_packed_position_ids(paged_ctx, device=device)
+            causal_mask = None  # Handled per-sequence inside PagedAttention
+        else:
+            past_len = kv_cache.seq_len if kv_cache is not None else 0
+            if position_ids is None:
+                position_ids = (
+                    torch.arange(past_len, past_len + seq_len, device=device, dtype=torch.long)
+                    .unsqueeze(0)
+                    .expand(batch_size, -1)
+                )
+            causal_mask = build_causal_mask(
+                query_len=seq_len,
+                past_len=past_len,
+                device=device,
+                dtype=hidden_states.dtype,
             )
 
         cos, sin = self.rotary_emb(position_ids=position_ids, dtype=hidden_states.dtype)
-        causal_mask = build_causal_mask(
-            query_len=seq_len,
-            past_len=past_len,
-            device=device,
-            dtype=hidden_states.dtype,
-        )
 
         for layer in self.layers:
             hidden_states = layer(
@@ -142,7 +157,11 @@ class TransformerBackbone(nn.Module):
                 sin=sin,
                 attention_mask=causal_mask,
                 kv_cache=kv_cache,
+                paged_ctx=paged_ctx,
             )
+
+        if paged_ctx is not None:
+            paged_ctx.cache_manager.commit_step(paged_ctx)
 
         return self.norm(hidden_states)  # [B, T, H]
 
@@ -164,25 +183,34 @@ class MiniLLMForCausalLM(nn.Module):
         input_ids: torch.Tensor,
         position_ids: torch.Tensor | None = None,
         kv_cache: KVCache | None = None,
+        paged_ctx: PagedAttentionContext | None = None,
         last_token_only: bool = False,
     ) -> torch.Tensor:
         """Run forward pass and return next-token logits.
 
-        Args:
-            input_ids: [B, T]
-            position_ids: optional [B, T]
-            kv_cache: optional pre-allocated KVCache
-            last_token_only: If True, only project the final hidden state [B, 1, H] through
-                `lm_head` -> saves huge memory & compute during Prefill (vocab_size=151,936!).
+        When `paged_ctx` is provided with `last_token_only=True`:
+            Extracts the final hidden state of EACH packed sequence and returns
+            shape `[num_seqs, 1, vocab_size]` — zero wasted lm_head compute on prompt prefixes!
         """
         hidden_states = self.model(
             input_ids=input_ids,
             position_ids=position_ids,
             kv_cache=kv_cache,
+            paged_ctx=paged_ctx,
         )
         if last_token_only:
-            hidden_states = hidden_states[:, -1:, :]  # [B, 1, H]
-        logits = self.lm_head(hidden_states)  # [B, 1 or T, vocab_size]
+            if paged_ctx is not None:
+                # Extract the final token position of each sequence in the packed [1, total_T, H] tensor
+                end_indices = []
+                running = 0
+                for q_len in paged_ctx.query_lens:
+                    running += q_len
+                    end_indices.append(running - 1)
+                idx = torch.tensor(end_indices, device=hidden_states.device, dtype=torch.long)
+                hidden_states = hidden_states[0, idx, :].unsqueeze(1)  # [num_seqs, 1, H]
+            else:
+                hidden_states = hidden_states[:, -1:, :]  # [B, 1, H]
+        logits = self.lm_head(hidden_states)  # [B_or_num_seqs, 1 or T, vocab_size]
         return logits
 
     @classmethod
@@ -203,10 +231,8 @@ class MiniLLMForCausalLM(nn.Module):
             )
 
         config = ModelConfig.from_hf_json(local_dir / "config.json")
-        # Instantiate model in target dtype to avoid allocating double memory on large models
         model = cls(config).to(dtype=dtype)
 
-        # Discover either sharded or single-file safetensors weights
         index_path = local_dir / "model.safetensors.index.json"
         if index_path.exists():
             with open(index_path, "r", encoding="utf-8") as f:
@@ -231,7 +257,6 @@ class MiniLLMForCausalLM(nn.Module):
             f"Weight mismatch! missing={missing}, unexpected={unexpected}"
         )
 
-        # Re-tie weights after load_state_dict so lm_head and embed_tokens share storage
         if config.tie_word_embeddings:
             model.lm_head.weight = model.model.embed_tokens.weight
 

@@ -8,14 +8,14 @@ A clean, educational yet benchmark-driven LLM inference engine built from scratc
 - [x] **M1**: From-scratch modern Transformer (`RMSNorm`, `RoPE`, `GQA`, `SwiGLU`) + direct `safetensors` loading + `0.00e+00` numerical parity with HuggingFace
 - [x] **M2**: Standardized benchmark harness (`TTFT`, `TPOT`, `Throughput`, `Peak VRAM`, `torch.profiler`)
 - [x] **M3**: Pre-allocated contiguous KV Cache (`O(1)` in-place update) + Naive vs Cached scaling benchmark & profiler analysis
-- [ ] **M4**: PagedAttention (`BlockManager`, physical KV block pool, block tables, zero fragmentation)
+- [x] **M4**: PagedAttention (`BlockAllocator`, `PagedKVCacheManager`, packed ragged batching, 97% KV utilization & 8.6x–14x concurrent batch capacity)
 - [ ] **M5**: Continuous Batching Scheduler (iteration-level Prefill/Decode scheduling)
 - [ ] **M6**: Weight Quantization (`W8A16`/`W4A16`) or Speculative Decoding + final benchmark charts
 
 ## Quickstart
 
 ```bash
-# Run all unit tests + HuggingFace & KV-Cache parity checks
+# Run all unit tests + HuggingFace, KV-Cache & PagedAttention parity checks
 .venv/bin/pytest -v -s
 
 # Run M1 from-scratch generation on Qwen2.5-0.5B-Instruct
@@ -23,6 +23,9 @@ A clean, educational yet benchmark-driven LLM inference engine built from scratc
 
 # Run M2/M3 Naive vs KV-Cache benchmark + torch.profiler analysis
 .venv/bin/python scripts/benchmark_m2_m3.py --gen-lengths 32 64 128 256
+
+# Run M4 Static KV Cache vs PagedAttention capacity & latency benchmark
+.venv/bin/python scripts/benchmark_m4_paged.py --block-size 16 --max-new-tokens 128
 ```
 
 ## M3 Benchmark Snapshot (`Qwen2.5-0.5B-Instruct`, FP16, Apple Silicon MPS)

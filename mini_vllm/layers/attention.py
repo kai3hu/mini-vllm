@@ -1,4 +1,4 @@
-"""Grouped-Query Attention (GQA) with optional KV Cache support (M1 + M3)."""
+"""Grouped-Query Attention (GQA) supporting Naive (M1), Contiguous KV Cache (M3), and PagedAttention (M4)."""
 
 from __future__ import annotations
 
@@ -14,6 +14,7 @@ from mini_vllm.layers.rope import apply_rotary_pos_emb
 
 if TYPE_CHECKING:
     from mini_vllm.kv_cache import KVCache
+    from mini_vllm.paged_cache import PagedAttentionContext
 
 
 def repeat_kv(hidden_states: torch.Tensor, n_rep: int) -> torch.Tensor:
@@ -35,15 +36,27 @@ def repeat_kv(hidden_states: torch.Tensor, n_rep: int) -> torch.Tensor:
     return expanded.reshape(batch, num_kv_heads * n_rep, seq_len, head_dim)
 
 
-class GroupedQueryAttention(nn.Module):
-    """Grouped-Query Attention (GQA) with RoPE and optional pre-allocated KV Cache.
+def repeat_kv_blocks(kv_blocks: torch.Tensor, n_rep: int) -> torch.Tensor:
+    """Broadcast KV heads inside fetched physical blocks.
 
-    Why GQA matters for LLM Inference (favorite ML Infra interview question!):
-    - Standard MHA has num_kv_heads == num_attention_heads -> huge KV cache memory!
-    - In Decode phase, loading the KV cache from HBM is the primary memory-bandwidth bottleneck.
-    - Qwen2.5-0.5B uses 14 Q heads but only 2 KV heads (7x smaller KV cache!).
-    - Llama-3-8B uses 32 Q heads and 8 KV heads (4x smaller KV cache!).
+    Args:
+        kv_blocks: [num_seq_blocks, block_size, num_kv_heads, head_dim]
+        n_rep: num_attention_heads // num_kv_heads
+
+    Returns:
+        Tensor of shape [num_seq_blocks, block_size, num_heads, head_dim].
     """
+    if n_rep == 1:
+        return kv_blocks
+    num_blocks, block_size, num_kv_heads, head_dim = kv_blocks.shape
+    expanded = kv_blocks[:, :, :, None, :].expand(
+        num_blocks, block_size, num_kv_heads, n_rep, head_dim
+    )
+    return expanded.reshape(num_blocks, block_size, num_kv_heads * n_rep, head_dim)
+
+
+class GroupedQueryAttention(nn.Module):
+    """Grouped-Query Attention (GQA) with RoPE, Contiguous KV Cache, and PagedAttention."""
 
     def __init__(self, config: ModelConfig, layer_idx: int = 0) -> None:
         super().__init__()
@@ -77,6 +90,90 @@ class GroupedQueryAttention(nn.Module):
             bias=False,
         )
 
+    def _paged_attention(
+        self,
+        q: torch.Tensor,
+        k: torch.Tensor,
+        v: torch.Tensor,
+        paged_ctx: PagedAttentionContext,
+    ) -> torch.Tensor:
+        """Compute exact block-wise PagedAttention over non-contiguous physical KV blocks.
+
+        Args:
+            q: [1, num_heads, total_tokens, head_dim]   (packed across all sequences in batch)
+            k: [1, num_kv_heads, total_tokens, head_dim]
+            v: [1, num_kv_heads, total_tokens, head_dim]
+            paged_ctx: Metadata mapping packed tokens -> physical KV blocks.
+
+        Returns:
+            output: [1, total_tokens, hidden_size]
+        """
+        cm = paged_ctx.cache_manager
+        block_size = cm.block_size
+        device = q.device
+        dtype = q.dtype
+
+        # 1. Single vectorized scatter write into the physical KV block pool:
+        #    [1, n_kv, total_tokens, d] -> [total_tokens, n_kv, d]
+        k_flat = k.squeeze(0).transpose(0, 1).contiguous()
+        v_flat = v.squeeze(0).transpose(0, 1).contiguous()
+        cm.write_kv(self.layer_idx, k_flat, v_flat, paged_ctx.slot_mapping)
+
+        # 2. Compute block-wise attention for each sequence directly over its physical blocks
+        q_packed = q.squeeze(0)  # [num_heads, total_tokens, head_dim]
+        seq_outputs: list[torch.Tensor] = []
+        token_offset = 0
+
+        for seq_id, q_len, past_len in zip(
+            paged_ctx.seq_ids, paged_ctx.query_lens, paged_ctx.past_lens
+        ):
+            q_seq = q_packed[:, token_offset : token_offset + q_len, :]  # [n_h, q_len, d]
+            token_offset += q_len
+            total_len = past_len + q_len
+
+            # Fetch ONLY this sequence's non-contiguous physical blocks:
+            # shape = [num_seq_blocks, block_size, n_kv, d]
+            k_blocks, v_blocks = cm.get_sequence_kv_blocks(self.layer_idx, seq_id)
+            num_seq_blocks = k_blocks.shape[0]
+            padded_len = num_seq_blocks * block_size
+
+            # Expand GQA KV heads -> [num_seq_blocks, block_size, n_h, d]
+            k_blocks = repeat_kv_blocks(k_blocks, self.num_kv_groups)
+            v_blocks = repeat_kv_blocks(v_blocks, self.num_kv_groups)
+
+            # Reshape blocks for batched dot product over (num_seq_blocks, block_size) slots:
+            # [n_h, num_seq_blocks * block_size, d]
+            k_phys = k_blocks.permute(2, 0, 1, 3).reshape(self.num_heads, padded_len, self.head_dim)
+            v_phys = v_blocks.permute(2, 0, 1, 3).reshape(self.num_heads, padded_len, self.head_dim)
+
+            # Attention scores over all slots in allocated physical blocks: [n_h, q_len, padded_len]
+            scores = torch.matmul(q_seq, k_phys.transpose(-2, -1)) * self.scale
+
+            # Mask out: (a) unused tail slots in the final physical block (key_pos >= total_len)
+            #           (b) future positions during prefill / chunked prefill (key_pos > query_pos)
+            key_positions = torch.arange(padded_len, device=device)  # [padded_len]
+            query_positions = torch.arange(past_len, total_len, device=device)  # [q_len]
+            # valid[i, j] = (j < total_len) and (j <= query_positions[i])
+            invalid_mask = (key_positions.unsqueeze(0) > query_positions.unsqueeze(1)) | (
+                key_positions.unsqueeze(0) >= total_len
+            )
+            scores = scores.masked_fill(invalid_mask.unsqueeze(0), float("-inf"))
+
+            # Softmax across all physical block slots in fp32 for stability
+            probs = F.softmax(scores, dim=-1, dtype=torch.float32).to(dtype)
+
+            # Weighted sum of physical V blocks: [n_h, q_len, d] -> [q_len, hidden_size]
+            out_seq = (
+                torch.matmul(probs, v_phys)
+                .transpose(0, 1)
+                .contiguous()
+                .view(q_len, self.hidden_size)
+            )
+            seq_outputs.append(out_seq)
+
+        # Concatenate packed outputs back to [1, total_tokens, hidden_size]
+        return torch.cat(seq_outputs, dim=0).unsqueeze(0)
+
     def forward(
         self,
         hidden_states: torch.Tensor,
@@ -84,21 +181,12 @@ class GroupedQueryAttention(nn.Module):
         sin: torch.Tensor,
         attention_mask: torch.Tensor | None = None,
         kv_cache: KVCache | None = None,
+        paged_ctx: PagedAttentionContext | None = None,
     ) -> torch.Tensor:
-        """Compute causal Grouped-Query Attention (supports both Prefill and KV-Cached Decode).
-
-        Args:
-            hidden_states: [B, T, H]  (Prefill: T=prompt_len; Decode: T=1)
-            cos, sin: [B, 1, T, head_dim]
-            attention_mask: optional additive mask [1, 1, T, S] with 0 for keep and -inf for mask.
-            kv_cache: optional KVCache storing past keys/values of length `past_len`.
-
-        Returns:
-            output: [B, T, H]
-        """
+        """Compute causal Grouped-Query Attention (Naive / Contiguous KV Cache / PagedAttention)."""
         batch_size, seq_len, _ = hidden_states.shape
 
-        # 1. Project Q, K, V only for the NEW tokens T -> [B, n_heads, T, head_dim]
+        # 1. Project Q, K, V only for the NEW tokens -> [B, n_heads, T, head_dim]
         q = self.q_proj(hidden_states).view(
             batch_size, seq_len, self.num_heads, self.head_dim
         ).transpose(1, 2)
@@ -109,32 +197,29 @@ class GroupedQueryAttention(nn.Module):
             batch_size, seq_len, self.num_kv_heads, self.head_dim
         ).transpose(1, 2)
 
-        # 2. Apply RoPE to the NEW tokens BEFORE caching K!
-        #    (Caching post-RoPE K avoids recomputing RoPE on past tokens every decode step.)
+        # 2. Apply RoPE to the NEW tokens BEFORE caching K
         q, k = apply_rotary_pos_emb(q, k, cos, sin)
 
-        # 3. Append new K/V to cache (if provided) and retrieve full history [B, n_kv, S, head_dim]
+        # 3a. Milestone 4 path: PagedAttention (non-contiguous physical blocks, packed batch)
+        if paged_ctx is not None:
+            assert batch_size == 1, "PagedAttention expects packed input shape [1, total_tokens, H]"
+            attn_output = self._paged_attention(q, k, v, paged_ctx)
+            return self.o_proj(attn_output)
+
+        # 3b. Milestone 1 / Milestone 3 path: Naive or Contiguous static KV Cache
         if kv_cache is not None:
             k, v = kv_cache.update(self.layer_idx, k, v)
 
-        # 4. Expand K/V heads to match Q heads for grouped dot-product attention
         k_expanded = repeat_kv(k, self.num_kv_groups)  # [B, num_heads, S, head_dim]
         v_expanded = repeat_kv(v, self.num_kv_groups)  # [B, num_heads, S, head_dim]
 
-        # 5. Scaled Dot-Product Attention:
-        #    Prefill: [B, n_h, T, d] @ [B, n_h, d, T] -> [B, n_h, T, T] (Compute-bound GEMM)
-        #    Decode : [B, n_h, 1, d] @ [B, n_h, d, S] -> [B, n_h, 1, S] (Memory-bandwidth-bound GEMV!)
         attn_scores = torch.matmul(q, k_expanded.transpose(-2, -1)) * self.scale
-
         if attention_mask is not None:
             attn_scores = attn_scores + attention_mask
 
-        # Softmax in fp32 for numerical stability, then cast back to input dtype
         attn_probs = F.softmax(attn_scores, dim=-1, dtype=torch.float32).to(q.dtype)
-
         attn_output = torch.matmul(attn_probs, v_expanded)  # [B, n_h, T, head_dim]
 
-        # 6. Merge heads back to [B, T, H] and apply output projection
         attn_output = (
             attn_output.transpose(1, 2).contiguous().view(batch_size, seq_len, self.hidden_size)
         )
