@@ -141,23 +141,24 @@ class GroupedQueryAttention(nn.Module):
             k_blocks = repeat_kv_blocks(k_blocks, self.num_kv_groups)
             v_blocks = repeat_kv_blocks(v_blocks, self.num_kv_groups)
 
-            # Reshape blocks for batched dot product over (num_seq_blocks, block_size) slots:
-            # [n_h, num_seq_blocks * block_size, d]
-            k_phys = k_blocks.permute(2, 0, 1, 3).reshape(self.num_heads, padded_len, self.head_dim)
-            v_phys = v_blocks.permute(2, 0, 1, 3).reshape(self.num_heads, padded_len, self.head_dim)
+            # Reshape blocks and slice strictly to valid `total_len` slots:
+            # avoids touching unused tail slots (immune to NaN * 0.0) and skips wasted tail FLOPs.
+            k_phys = k_blocks.permute(2, 0, 1, 3).reshape(
+                self.num_heads, padded_len, self.head_dim
+            )[:, :total_len, :]
+            v_phys = v_blocks.permute(2, 0, 1, 3).reshape(
+                self.num_heads, padded_len, self.head_dim
+            )[:, :total_len, :]
 
-            # Attention scores over all slots in allocated physical blocks: [n_h, q_len, padded_len]
+            # Attention scores over valid physical block slots: [n_h, q_len, total_len]
             scores = torch.matmul(q_seq, k_phys.transpose(-2, -1)) * self.scale
 
-            # Mask out: (a) unused tail slots in the final physical block (key_pos >= total_len)
-            #           (b) future positions during prefill / chunked prefill (key_pos > query_pos)
-            key_positions = torch.arange(padded_len, device=device)  # [padded_len]
-            query_positions = torch.arange(past_len, total_len, device=device)  # [q_len]
-            # valid[i, j] = (j < total_len) and (j <= query_positions[i])
-            invalid_mask = (key_positions.unsqueeze(0) > query_positions.unsqueeze(1)) | (
-                key_positions.unsqueeze(0) >= total_len
-            )
-            scores = scores.masked_fill(invalid_mask.unsqueeze(0), float("-inf"))
+            # Causal mask needed only when q_len > 1 (prefill / chunked prefill)
+            if q_len > 1:
+                key_positions = torch.arange(total_len, device=device)  # [total_len]
+                query_positions = torch.arange(past_len, total_len, device=device)  # [q_len]
+                invalid_mask = key_positions.unsqueeze(0) > query_positions.unsqueeze(1)
+                scores = scores.masked_fill(invalid_mask.unsqueeze(0), float("-inf"))
 
             # Softmax across all physical block slots in fp32 for stability
             probs = F.softmax(scores, dim=-1, dtype=torch.float32).to(dtype)

@@ -9,13 +9,13 @@ A clean, educational yet benchmark-driven LLM inference engine built from scratc
 - [x] **M2**: Standardized benchmark harness (`TTFT`, `TPOT`, `Throughput`, `Peak VRAM`, `torch.profiler`)
 - [x] **M3**: Pre-allocated contiguous KV Cache (`O(1)` in-place update) + Naive vs Cached scaling benchmark & profiler analysis
 - [x] **M4**: PagedAttention (`BlockAllocator`, `PagedKVCacheManager`, packed ragged batching, 97% KV utilization & 8.6x–14x concurrent batch capacity)
-- [ ] **M5**: Continuous Batching Scheduler (iteration-level Prefill/Decode scheduling)
+- [x] **M5**: Continuous Batching Scheduler (iteration-level mixed Prefill/Decode, LIFO preemption & recomputation, **2.44x throughput** & **69.5% latency reduction** vs Static Batching)
 - [ ] **M6**: Weight Quantization (`W8A16`/`W4A16`) or Speculative Decoding + final benchmark charts
 
 ## Quickstart
 
 ```bash
-# Run all unit tests + HuggingFace, KV-Cache & PagedAttention parity checks
+# Run all 17 unit & parity tests (layers, HF parity, KV cache, PagedAttention, Continuous Batching)
 .venv/bin/pytest -v -s
 
 # Run M1 from-scratch generation on Qwen2.5-0.5B-Instruct
@@ -26,6 +26,9 @@ A clean, educational yet benchmark-driven LLM inference engine built from scratc
 
 # Run M4 Static KV Cache vs PagedAttention capacity & latency benchmark
 .venv/bin/python scripts/benchmark_m4_paged.py --block-size 16 --max-new-tokens 128
+
+# Run M5 Sequential vs Static vs Continuous Batching benchmark + Gantt chart
+.venv/bin/python scripts/benchmark_m5_continuous_batching.py --max-num-seqs 4 --block-size 16
 ```
 
 ## M3 Benchmark Snapshot (`Qwen2.5-0.5B-Instruct`, FP16, Apple Silicon MPS)

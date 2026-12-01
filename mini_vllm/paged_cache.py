@@ -122,8 +122,8 @@ class PagedKVCacheManager:
             self.num_kv_heads,
             self.head_dim,
         )
-        self.k_pool = torch.empty(pool_shape, device=self.device, dtype=dtype)
-        self.v_pool = torch.empty(pool_shape, device=self.device, dtype=dtype)
+        self.k_pool = torch.zeros(pool_shape, device=self.device, dtype=dtype)
+        self.v_pool = torch.zeros(pool_shape, device=self.device, dtype=dtype)
 
     @classmethod
     def from_memory_budget_mb(
