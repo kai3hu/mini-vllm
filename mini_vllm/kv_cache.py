@@ -95,6 +95,12 @@ class KVCache:
         """Logically clear the cache without freeing GPU memory (O(1) reuse)."""
         self.seq_len = 0
 
+    def truncate(self, new_seq_len: int) -> None:
+        """O(1) KV Cache rollback used by Speculative Decoding when draft tokens are rejected."""
+        if not (0 <= new_seq_len <= self.seq_len):
+            raise ValueError(f"Cannot truncate seq_len={self.seq_len} to {new_seq_len}")
+        self.seq_len = new_seq_len
+
     def allocated_memory_mb(self) -> float:
         """Total GPU memory reserved by this static KV cache in MB."""
         total_bytes = (
