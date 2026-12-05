@@ -178,6 +178,12 @@ class MiniLLMForCausalLM(nn.Module):
         if config.tie_word_embeddings:
             self.lm_head.weight = self.model.embed_tokens.weight
 
+    def set_use_sdpa(self, enabled: bool = True) -> "MiniLLMForCausalLM":
+        """Toggle fused FlashAttention / cuDNN SDPA across all Transformer layers."""
+        for layer in self.model.layers:
+            layer.self_attn.use_sdpa = enabled
+        return self
+
     def forward(
         self,
         input_ids: torch.Tensor,

@@ -67,6 +67,8 @@ class GroupedQueryAttention(nn.Module):
         self.head_dim = config.head_dim
         self.num_kv_groups = config.num_kv_groups
         self.scale = 1.0 / math.sqrt(self.head_dim)
+        # Optional fused FlashAttention / cuDNN SDPA fast path (off by default for eager teaching parity)
+        self.use_sdpa: bool = False
 
         self.q_proj = nn.Linear(
             self.hidden_size,
@@ -137,39 +139,71 @@ class GroupedQueryAttention(nn.Module):
             num_seq_blocks = k_blocks.shape[0]
             padded_len = num_seq_blocks * block_size
 
-            # Expand GQA KV heads -> [num_seq_blocks, block_size, n_h, d]
-            k_blocks = repeat_kv_blocks(k_blocks, self.num_kv_groups)
-            v_blocks = repeat_kv_blocks(v_blocks, self.num_kv_groups)
+            if self.use_sdpa:
+                # Fused Flash/cuDNN SDPA directly over sliced physical blocks without materializing [n_h, q, S]
+                k_kv = k_blocks.permute(2, 0, 1, 3).reshape(
+                    self.num_kv_heads, padded_len, self.head_dim
+                )[:, :total_len, :].unsqueeze(0)  # [1, n_kv, total_len, d]
+                v_kv = v_blocks.permute(2, 0, 1, 3).reshape(
+                    self.num_kv_heads, padded_len, self.head_dim
+                )[:, :total_len, :].unsqueeze(0)
+                q_4d = q_seq.unsqueeze(0)  # [1, n_h, q_len, d]
+                if q_len == 1:
+                    attn_4d = F.scaled_dot_product_attention(
+                        q_4d, k_kv, v_kv, is_causal=False, enable_gqa=(self.num_kv_groups > 1)
+                    )
+                elif past_len == 0:
+                    attn_4d = F.scaled_dot_product_attention(
+                        q_4d, k_kv, v_kv, is_causal=True, enable_gqa=(self.num_kv_groups > 1)
+                    )
+                else:
+                    key_positions = torch.arange(total_len, device=device)
+                    query_positions = torch.arange(past_len, total_len, device=device)
+                    bool_mask = key_positions.unsqueeze(0) <= query_positions.unsqueeze(1)
+                    attn_4d = F.scaled_dot_product_attention(
+                        q_4d,
+                        k_kv,
+                        v_kv,
+                        attn_mask=bool_mask,
+                        enable_gqa=(self.num_kv_groups > 1),
+                    )
+                out_seq = (
+                    attn_4d.squeeze(0).transpose(0, 1).contiguous().view(q_len, self.hidden_size)
+                )
+            else:
+                # Expand GQA KV heads -> [num_seq_blocks, block_size, n_h, d]
+                k_blocks_exp = repeat_kv_blocks(k_blocks, self.num_kv_groups)
+                v_blocks_exp = repeat_kv_blocks(v_blocks, self.num_kv_groups)
 
-            # Reshape blocks and slice strictly to valid `total_len` slots:
-            # avoids touching unused tail slots (immune to NaN * 0.0) and skips wasted tail FLOPs.
-            k_phys = k_blocks.permute(2, 0, 1, 3).reshape(
-                self.num_heads, padded_len, self.head_dim
-            )[:, :total_len, :]
-            v_phys = v_blocks.permute(2, 0, 1, 3).reshape(
-                self.num_heads, padded_len, self.head_dim
-            )[:, :total_len, :]
+                # Reshape blocks and slice strictly to valid `total_len` slots:
+                # avoids touching unused tail slots (immune to NaN * 0.0) and skips wasted tail FLOPs.
+                k_phys = k_blocks_exp.permute(2, 0, 1, 3).reshape(
+                    self.num_heads, padded_len, self.head_dim
+                )[:, :total_len, :]
+                v_phys = v_blocks_exp.permute(2, 0, 1, 3).reshape(
+                    self.num_heads, padded_len, self.head_dim
+                )[:, :total_len, :]
 
-            # Attention scores over valid physical block slots: [n_h, q_len, total_len]
-            scores = torch.matmul(q_seq, k_phys.transpose(-2, -1)) * self.scale
+                # Attention scores over valid physical block slots: [n_h, q_len, total_len]
+                scores = torch.matmul(q_seq, k_phys.transpose(-2, -1)) * self.scale
 
-            # Causal mask needed only when q_len > 1 (prefill / chunked prefill)
-            if q_len > 1:
-                key_positions = torch.arange(total_len, device=device)  # [total_len]
-                query_positions = torch.arange(past_len, total_len, device=device)  # [q_len]
-                invalid_mask = key_positions.unsqueeze(0) > query_positions.unsqueeze(1)
-                scores = scores.masked_fill(invalid_mask.unsqueeze(0), float("-inf"))
+                # Causal mask needed only when q_len > 1 (prefill / chunked prefill)
+                if q_len > 1:
+                    key_positions = torch.arange(total_len, device=device)  # [total_len]
+                    query_positions = torch.arange(past_len, total_len, device=device)  # [q_len]
+                    invalid_mask = key_positions.unsqueeze(0) > query_positions.unsqueeze(1)
+                    scores = scores.masked_fill(invalid_mask.unsqueeze(0), float("-inf"))
 
-            # Softmax across all physical block slots in fp32 for stability
-            probs = F.softmax(scores, dim=-1, dtype=torch.float32).to(dtype)
+                # Softmax across all physical block slots in fp32 for stability
+                probs = F.softmax(scores, dim=-1, dtype=torch.float32).to(dtype)
 
-            # Weighted sum of physical V blocks: [n_h, q_len, d] -> [q_len, hidden_size]
-            out_seq = (
-                torch.matmul(probs, v_phys)
-                .transpose(0, 1)
-                .contiguous()
-                .view(q_len, self.hidden_size)
-            )
+                # Weighted sum of physical V blocks: [n_h, q_len, d] -> [q_len, hidden_size]
+                out_seq = (
+                    torch.matmul(probs, v_phys)
+                    .transpose(0, 1)
+                    .contiguous()
+                    .view(q_len, self.hidden_size)
+                )
             seq_outputs.append(out_seq)
 
         # Concatenate packed outputs back to [1, total_tokens, hidden_size]
@@ -211,15 +245,30 @@ class GroupedQueryAttention(nn.Module):
         if kv_cache is not None:
             k, v = kv_cache.update(self.layer_idx, k, v)
 
-        k_expanded = repeat_kv(k, self.num_kv_groups)  # [B, num_heads, S, head_dim]
-        v_expanded = repeat_kv(v, self.num_kv_groups)  # [B, num_heads, S, head_dim]
+        if self.use_sdpa:
+            # Fused Flash/cuDNN SDPA with native GQA (skips materializing repeat_kv in HBM!)
+            if attention_mask is None:
+                attn_output = F.scaled_dot_product_attention(
+                    q, k, v, is_causal=False, enable_gqa=(self.num_kv_groups > 1)
+                )
+            elif q.shape[2] == k.shape[2]:
+                attn_output = F.scaled_dot_product_attention(
+                    q, k, v, is_causal=True, enable_gqa=(self.num_kv_groups > 1)
+                )
+            else:
+                attn_output = F.scaled_dot_product_attention(
+                    q, k, v, attn_mask=attention_mask, enable_gqa=(self.num_kv_groups > 1)
+                )
+        else:
+            k_expanded = repeat_kv(k, self.num_kv_groups)  # [B, num_heads, S, head_dim]
+            v_expanded = repeat_kv(v, self.num_kv_groups)  # [B, num_heads, S, head_dim]
 
-        attn_scores = torch.matmul(q, k_expanded.transpose(-2, -1)) * self.scale
-        if attention_mask is not None:
-            attn_scores = attn_scores + attention_mask
+            attn_scores = torch.matmul(q, k_expanded.transpose(-2, -1)) * self.scale
+            if attention_mask is not None:
+                attn_scores = attn_scores + attention_mask
 
-        attn_probs = F.softmax(attn_scores, dim=-1, dtype=torch.float32).to(q.dtype)
-        attn_output = torch.matmul(attn_probs, v_expanded)  # [B, n_h, T, head_dim]
+            attn_probs = F.softmax(attn_scores, dim=-1, dtype=torch.float32).to(q.dtype)
+            attn_output = torch.matmul(attn_probs, v_expanded)  # [B, n_h, T, head_dim]
 
         attn_output = (
             attn_output.transpose(1, 2).contiguous().view(batch_size, seq_len, self.hidden_size)
